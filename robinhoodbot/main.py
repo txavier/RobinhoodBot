@@ -33,6 +33,7 @@ from email.mime.multipart import MIMEMultipart
 from scipy.stats import linregress
 from pyotp import TOTP as otp
 from robin_stocks_adapter import rsa, api_tracker, clear_all_caches, cache_stats
+from exclusion import load_exclusion_policy
 
 # Ensure logs directory exists
 os.makedirs('logs', exist_ok=True)
@@ -1900,8 +1901,35 @@ def scan_stocks():
         open_stock_orders = rsa.get_all_open_stock_orders()
         is_market_open = is_market_open_now()
 
+        # Symbols the user has added to the exclusion watchlist. Exclusion must
+        # gate sells as well as buys: otherwise a held excluded symbol is still
+        # liquidated by take-profit, stop-loss, trailing-stop or death-cross.
+        exclusion_policy = load_exclusion_policy(
+            lambda name: rsa.get_watchlist_by_name(name=name),
+            auto_invest_exclusion_watchlist,
+            enabled=use_exclusion_watchlist)
+        if exclusion_policy.all_sells_blocked:
+            # Fail closed: if we cannot determine which symbols are excluded,
+            # do not auto-sell anything this scan rather than risk liquidating
+            # a position the user asked us to leave alone.
+            exclusion_error = "Warning: could not load exclusion watchlist '" + \
+                str(auto_invest_exclusion_watchlist) + "': " + \
+                str(exclusion_policy.error) + ". Skipping automatic sells for this scan."
+            print(exclusion_error)
+            json_logger.log("sell_skipped_exclusion_unavailable", exclusion_error,
+                            {"reason": "exclusion_watchlist_unavailable"})
+
         day_trade_message = ""
         for symbol in portfolio_symbols:
+            if exclusion_policy.all_sells_blocked:
+                break
+            if exclusion_policy.blocks_sell(symbol):
+                skip_message = symbol + " skipped: it is in the exclusion watchlist '" + \
+                    auto_invest_exclusion_watchlist + "'. No automatic sell."
+                print(skip_message)
+                json_logger.log("sell_skipped_excluded", skip_message,
+                                {"symbol": symbol, "reason": "exclusion_watchlist"})
+                continue
             # If the market is open and there are open stock orders still pending
             # 5 at least minutes after the opening bell, cancel them.  This is meant to remove orders
             # that are still pending because the buy price has gone far higher
