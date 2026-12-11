@@ -23,7 +23,7 @@ import json
 import math
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
@@ -42,37 +42,6 @@ try:
 except ImportError:
     YFINANCE_AVAILABLE = False
     yf = None
-
-# Import config settings
-try:
-    from config import (
-        stop_loss_percent, take_profit_percent, use_stop_loss,
-        golden_cross_buy_days, price_cap, use_price_cap,
-        min_volume, min_market_cap, purchase_limit_percentage,
-        use_purchase_limit_percentage, investing, version,
-        purchase_limit_mode,
-        use_eod_filter, use_profit_before_eod, use_price_5hr_check,
-        use_slope_ordering, use_price_cross_check
-    )
-except ImportError:
-    stop_loss_percent = 5
-    take_profit_percent = 0.70
-    use_stop_loss = True
-    golden_cross_buy_days = 3
-    price_cap = 2100
-    use_price_cap = True
-    min_volume = 1000000
-    min_market_cap = 400000
-    purchase_limit_percentage = 15
-    use_purchase_limit_percentage = True
-    investing = 10000
-    version = "backtest"
-    purchase_limit_mode = 2
-    use_eod_filter = True
-    use_profit_before_eod = True
-    use_price_5hr_check = True
-    use_slope_ordering = True
-    use_price_cross_check = True
 
 
 # US Stock Market Holidays (fixed dates and floating holidays)
@@ -225,6 +194,7 @@ class MarketCondition(Enum):
 class SellReason(Enum):
     DEATH_CROSS = "death_cross"
     STOP_LOSS = "stop_loss"
+    VOLATILITY_STOP = "volatility_stop"
     TRAILING_STOP = "trailing_stop"
     TAKE_PROFIT = "take_profit"
     SUDDEN_DROP = "sudden_drop"
@@ -244,6 +214,7 @@ class Trade:
     reason: str
     total_value: float = 0.0
     market_condition: str = ""  # NEW: track market state at trade time
+    execution_cost: float = 0.0
     
     def __post_init__(self):
         self.total_value = self.price * self.shares
@@ -516,6 +487,20 @@ def download_raw_market_index_data(
         pickle.dump(daily_data, f)
     
     return daily_data
+
+
+def chronological_windows(dates, windows):
+    """Divide ordered unique sessions into initial history and expanding evaluations."""
+    if windows < 1 or len(dates) < windows + 1:
+        raise ValueError('Need at least one initial session and one per walk-forward window')
+    if any(a >= b for a, b in zip(dates, dates[1:])):
+        raise ValueError('Sessions must be unique and strictly increasing')
+    size, remainder = divmod(len(dates), windows + 1)
+    start = size
+    for i in range(windows):
+        end = start + size + (i < remainder)
+        yield dates[:start], dates[start:end]
+        start = end
 
 
 def compute_market_conditions(
@@ -948,8 +933,22 @@ class IntradayTradingStrategy:
         uptrend_threshold_pct: float = 0.1,  # Min % above open to count as uptrend
         major_downtrend_threshold_pct: float = 1.0,  # Min % below week open for major downtrend
         use_momentum_check: bool = True,  # Check if market is recovering vs still falling
-        use_five_year_check: bool = True  # Reject stocks that haven't risen over available history (matches main.py five_year_check)
+        use_five_year_check: bool = True,  # Reject stocks that haven't risen over available history
+        *,
+        vol_lookback: Optional[int] = None,
+        vol_multiplier: float = 2.0,
+        vol_min_pct: float = 0.75,
+        vol_max_pct: float = 3.0,
     ):
+        if vol_lookback is not None and not (
+            vol_lookback >= 2 and 0 < vol_multiplier < math.inf
+            and 0 < vol_min_pct <= vol_max_pct < 100
+        ):
+            raise ValueError('Invalid volatility stop parameters')
+        self.vol_lookback = vol_lookback
+        self.vol_multiplier = vol_multiplier
+        self.vol_min_pct = vol_min_pct
+        self.vol_max_pct = vol_max_pct
         self.short_sma = short_sma
         self.long_sma = long_sma
         self.golden_cross_buy_days = golden_cross_buy_days
@@ -1036,6 +1035,8 @@ class IntradayTradingStrategy:
         # can do a simple column lookup instead of calling linregress() per bar.
         lookback = 7  # default lookback_hours used in calculate_slope
         close = df['close']
+        if self.vol_lookback is not None:
+            df['_prior_vol_pct'] = close.pct_change().rolling(self.vol_lookback).std(ddof=0).shift(1) * 100
         slopes = np.full(len(df), 0.0)
         # Scale x-axis by 12 to match 5-minute granularity (see calculate_slope docs)
         x = np.arange(lookback + 1) * 12
@@ -1306,6 +1307,15 @@ class IntradayTradingStrategy:
         pct_change = position.profit_loss_pct(current_price)
         return pct_change <= -self.stop_loss_pct
     
+    def check_volatility_stop(self, position: Position, df: pd.DataFrame, idx: int) -> bool:
+        if self.vol_lookback is None:
+            return False
+        vol = df['_prior_vol_pct'].iat[idx]
+        if not math.isfinite(vol):
+            return False
+        threshold = min(self.vol_max_pct, max(self.vol_min_pct, self.vol_multiplier * vol))
+        return position.profit_loss_pct(df['close'].iat[idx]) <= -threshold
+
     def check_trailing_stop(self, position: Position, current_price: float) -> bool:
         """Check if trailing stop triggered.
         
@@ -1382,10 +1392,20 @@ class IntradayBacktester:
         initial_capital: float = 10000.0,
         max_positions: int = 5,
         max_position_pct: float = 20.0,  # purchase_limit_percentage
-        use_total_investment_cap: int = purchase_limit_mode,  # 0=legacy flawed, 1=total cap, 2=per-stock pct
+        use_total_investment_cap: int = 2,  # 0=legacy flawed, 1=total cap, 2=per-stock pct
         strategy: Optional[IntradayTradingStrategy] = None,
-        day_trade_limit: int = 3  # Pattern day trader limit
+        day_trade_limit: int = 3,  # Pattern day trader limit
+        *,
+        fee_bps: float = 0.0,
+        slippage_bps: float = 0.0,
+        net_profit_floor_pct: Optional[float] = None,
     ):
+        if not (0 <= fee_bps and 0 <= slippage_bps and fee_bps + slippage_bps < 10000):
+            raise ValueError('Costs must be nonnegative and sum to less than 10000 bps')
+        self.cost_rate = (fee_bps + slippage_bps) / 10000
+        if net_profit_floor_pct is not None and not 0 <= net_profit_floor_pct < math.inf:
+            raise ValueError('Profit floor must be finite and nonnegative')
+        self.net_profit_floor_pct = net_profit_floor_pct
         self.initial_capital = initial_capital
         self.max_positions = max_positions
         self.max_position_pct = max_position_pct
@@ -1430,7 +1450,7 @@ class IntradayBacktester:
     def get_portfolio_value(self, current_prices: Dict[str, float]) -> float:
         """Calculate total portfolio value"""
         positions_value = sum(
-            pos.current_value(current_prices.get(symbol, pos.avg_buy_price))
+            pos.current_value(current_prices.get(symbol, pos.avg_buy_price)) * (1 - self.cost_rate)
             for symbol, pos in self.positions.items()
         )
         return self.cash + positions_value
@@ -1447,6 +1467,7 @@ class IntradayBacktester:
         import math
         if not math.isfinite(price) or price <= 0:
             return 0
+        price *= 1 + self.cost_rate
         equity = self.cash + sum(p.total_cost for p in self.positions.values())
         if not math.isfinite(equity) or equity <= 0:
             return 0
@@ -1507,7 +1528,8 @@ class IntradayBacktester:
         if shares <= 0:
             return None
         
-        total_cost = price * shares
+        execution_cost = price * shares * self.cost_rate
+        total_cost = price * shares + execution_cost
         if total_cost > self.cash:
             return None
         
@@ -1520,6 +1542,7 @@ class IntradayBacktester:
             buy_timestamp=timestamp,
             traded_today=True
         )
+        self.positions[symbol].total_cost = total_cost
         
         # Track day trade
         self.symbols_traded_today.add(symbol)
@@ -1532,7 +1555,8 @@ class IntradayBacktester:
             shares=shares,
             timestamp=timestamp,
             reason=reason,
-            market_condition=market_condition
+            market_condition=market_condition,
+            execution_cost=execution_cost,
         )
         self.trades.append(trade)
         return trade
@@ -1553,7 +1577,8 @@ class IntradayBacktester:
         shares = position.shares
         total_value = price * shares
         
-        self.cash += total_value
+        execution_cost = total_value * self.cost_rate
+        self.cash += total_value - execution_cost
         
         # Track if this was a take profit
         if reason == SellReason.TAKE_PROFIT.value:
@@ -1568,7 +1593,8 @@ class IntradayBacktester:
             shares=shares,
             timestamp=timestamp,
             reason=reason,
-            market_condition=market_condition
+            market_condition=market_condition,
+            execution_cost=execution_cost,
         )
         self.trades.append(trade)
         return trade
@@ -1582,7 +1608,9 @@ class IntradayBacktester:
         verbose: bool = True,
         use_real_data: bool = False,
         real_data_cache: Dict[str, pd.DataFrame] = None,
-        real_market_cache: pd.DataFrame = None
+        real_market_cache: pd.DataFrame = None,
+        *,
+        trade_from: Optional[date] = None,
     ) -> Dict:
         """
         Run intraday backtest with generated or real data.
@@ -1603,6 +1631,7 @@ class IntradayBacktester:
             use_real_data: If True, download real data from Yahoo Finance via yfinance
             real_data_cache: Pre-downloaded symbol data dict (avoids re-downloading per gene)
             real_market_cache: Pre-downloaded market data DataFrame
+            trade_from: Explicit first trading date; earlier bars only warm indicators.
         
         Returns:
             Dictionary with backtest results
@@ -1710,8 +1739,12 @@ class IntradayBacktester:
         
         # Skip warmup period
         warmup_hours = self.strategy.long_sma + 10
-        if len(all_timestamps) > warmup_hours:
+        if trade_from is not None:
+            all_timestamps = [ts for ts in all_timestamps if ts.date() >= trade_from]
+        elif len(all_timestamps) > warmup_hours:
             all_timestamps = all_timestamps[warmup_hours:]
+        if not all_timestamps:
+            raise ValueError('No bars in the trading window')
         
         # Optimization 1: Build per-symbol datetime→index dicts for O(1) lookups
         symbol_ts_idx = {}
@@ -1747,6 +1780,7 @@ class IntradayBacktester:
             'five_year_check': 0
         }
         
+        last_prices = {}
         # Main simulation loop
         for timestamp in all_timestamps:
             # Track daily stats and reset daily state
@@ -1794,9 +1828,7 @@ class IntradayBacktester:
                 if idx is not None:
                     current_prices[symbol] = df.iloc[idx]['close']
             
-            # Record equity
-            portfolio_value = self.get_portfolio_value(current_prices)
-            self.equity_curve.append((timestamp, portfolio_value))
+            last_prices.update(current_prices)
             
             # Check positions for sell signals
             positions_to_check = list(self.positions.keys())
@@ -1822,6 +1854,9 @@ class IntradayBacktester:
                 # Check ALL sell conditions independently (matches main.py)
                 # main.py checks every condition and joins reasons with comma
                 sell_reasons_list = []
+                floor = self.net_profit_floor_pct
+                net_proceeds = position.current_value(price) * (1 - self.cost_rate)
+                allow_profit_exit = floor is None or net_proceeds >= position.total_cost * (1 + floor / 100)
                 
                 # 1. Death cross (with dynamic SMA)
                 if self.strategy.check_death_cross(df, current_idx, n1=n1, n2=n2)[0]:
@@ -1832,19 +1867,21 @@ class IntradayBacktester:
                     sell_reasons_list.append(SellReason.SUDDEN_DROP.value)
                 
                 # 3. Take profit
-                if self.strategy.check_take_profit(position, price):
+                if allow_profit_exit and self.strategy.check_take_profit(position, price):
                     sell_reasons_list.append(SellReason.TAKE_PROFIT.value)
                 
                 # 4. Profit before EOD
-                if self.strategy.check_profit_before_eod(position, price, timestamp):
+                if allow_profit_exit and self.strategy.check_profit_before_eod(position, price, timestamp):
                     sell_reasons_list.append(SellReason.PROFIT_BEFORE_EOD.value)
                 
                 # 5. Stop loss
                 if self.strategy.check_stop_loss(position, price):
                     sell_reasons_list.append(SellReason.STOP_LOSS.value)
+                if self.strategy.check_volatility_stop(position, df, current_idx):
+                    sell_reasons_list.append(SellReason.VOLATILITY_STOP.value)
                 
                 # 6. Trailing stop
-                if self.strategy.check_trailing_stop(position, price):
+                if allow_profit_exit and self.strategy.check_trailing_stop(position, price):
                     sell_reasons_list.append(SellReason.TRAILING_STOP.value)
                 
                 # 7. End of day close (optional, backtester-specific)
@@ -1856,8 +1893,8 @@ class IntradayBacktester:
                 if sell_reason:
                     trade = self.execute_sell(symbol, price, timestamp, sell_reason, market_condition)
                     if trade:
-                        pnl = (price - position.avg_buy_price) * position.shares
-                        pnl_pct = position.profit_loss_pct(price)
+                        pnl = trade.total_value - trade.execution_cost - position.total_cost
+                        pnl_pct = pnl / position.total_cost * 100
                         daily_trades += 1
                         daily_pnl += pnl
                         
@@ -1890,6 +1927,8 @@ class IntradayBacktester:
                     symbol_slopes.sort(key=lambda x: x[1], reverse=True)
                 
                 for symbol, slope, current_idx in symbol_slopes:
+                    if len(self.positions) >= self.max_positions:
+                        break
                     if symbol in self.positions:
                         continue
                     
@@ -1963,24 +2002,20 @@ class IntradayBacktester:
                             if verbose:
                                 print(f"  🟢 BUY  {symbol}: {shares}sh @ ${price:.2f} "
                                       f"[golden_cross, slope={slope:.4f}] Cost: ${price * shares:.2f}")
-        
+            self.equity_curve.append((timestamp, self.get_portfolio_value(last_prices)))
+
         # Close remaining positions at end of backtest
         if self.positions and verbose:
             print(f"\nClosing {len(self.positions)} remaining positions at end of backtest...")
         
-        final_prices = {}
-        for symbol, df in symbol_data.items():
-            if not df.empty:
-                final_prices[symbol] = df.iloc[-1]['close']
-        
         for symbol in list(self.positions.keys()):
-            if symbol in final_prices:
-                price = final_prices[symbol]
+            if symbol in last_prices:
+                price = last_prices[symbol]
                 position = self.positions[symbol]
                 trade = self.execute_sell(symbol, price, all_timestamps[-1], SellReason.END_OF_BACKTEST.value)
                 if trade and verbose:
-                    pnl = (price - position.avg_buy_price) * position.shares
-                    pnl_pct = position.profit_loss_pct(price)
+                    pnl = trade.total_value - trade.execution_cost - position.total_cost
+                    pnl_pct = pnl / position.total_cost * 100
                     print(f"  📤 CLOSE {symbol}: {position.shares:.0f}sh @ ${price:.2f} P/L: ${pnl:+.2f} ({pnl_pct:+.2f}%)")
         
         # Calculate final results
@@ -2029,16 +2064,13 @@ class IntradayBacktester:
         total_wins = 0.0
         total_losses = 0.0
         
-        buy_prices = {}
-        buy_shares = {}  # Track shares for exit reason P&L
+        buy_costs = {}
         for trade in self.trades:
             if trade.trade_type == TradeType.BUY:
-                buy_prices[trade.symbol] = trade.price
-                buy_shares[trade.symbol] = trade.shares
+                buy_costs[trade.symbol] = trade.total_value + trade.execution_cost
             elif trade.trade_type == TradeType.SELL:
-                if trade.symbol in buy_prices:
-                    buy_price = buy_prices[trade.symbol]
-                    pnl = (trade.price - buy_price) * trade.shares
+                if trade.symbol in buy_costs:
+                    pnl = trade.total_value - trade.execution_cost - buy_costs.pop(trade.symbol)
                     
                     # Track P&L per exit reason
                     if trade.reason in exit_reasons:
@@ -2054,9 +2086,7 @@ class IntradayBacktester:
                     else:
                         losing_trades += 1
                         total_losses += abs(pnl)
-                    del buy_prices[trade.symbol]
-                    if trade.symbol in buy_shares:
-                        del buy_shares[trade.symbol]
+
         
         final_capital = self.cash
         total_return = final_capital - self.initial_capital
@@ -2073,7 +2103,8 @@ class IntradayBacktester:
             drawdown = peak - equity
             if drawdown > max_drawdown:
                 max_drawdown = drawdown
-                max_drawdown_pct = (drawdown / peak) * 100
+            if peak > 0:
+                max_drawdown_pct = max(max_drawdown_pct, drawdown / peak * 100)
         
         # Calculate Sharpe ratio (simplified)
         if len(self.equity_curve) > 1:
@@ -2216,6 +2247,11 @@ class IntradayBacktester:
 
 
 def main():
+    # Legacy CLI defaults only; importing the offline engine never imports config.
+    try:
+        from config import price_cap, purchase_limit_mode, stop_loss_percent, take_profit_percent
+    except ImportError:
+        price_cap, purchase_limit_mode, stop_loss_percent, take_profit_percent = 2100, 2, 5, 0.70
     start_time = datetime.now()
     print(f"\n⏱️  Backtest started at: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
     
@@ -2366,6 +2402,7 @@ def main():
     backtester = IntradayBacktester(
         initial_capital=args.capital,
         max_positions=args.max_positions,
+        use_total_investment_cap=purchase_limit_mode,
         strategy=strategy
     )
     

@@ -52,7 +52,7 @@ from backtest_intraday import (
     IntradayBacktester, IntradayTradingStrategy,
     generate_market_data, generate_golden_cross_intraday,
     download_real_data, download_real_market_data,
-    download_raw_market_index_data, compute_market_conditions,
+    download_raw_market_index_data, compute_market_conditions, chronological_windows,
     YFINANCE_AVAILABLE
 )
 
@@ -1170,36 +1170,21 @@ class IntradayGeneticOptimizer:
                 n_windows = max(2, n_dates // 10)
                 self.config.walkforward_windows = n_windows
             
-            # Each window's test period is ~20% of total dates
-            test_size = max(5, n_dates // (n_windows + 1))
-            
             self._wf_windows = []
             self._wf_window_info = []
-            
+            n_windows = min(n_windows, n_dates // 5 - 1)
+            if n_windows < 1:
+                self._log("  ⚠️  Not enough dates for walk-forward validation.")
+                return
             self._log(f"\n📈 WALK-FORWARD VALIDATION: {n_windows} expanding windows")
             
-            for i in range(n_windows):
-                # Training: all dates up to the test window start
-                # Test: the next test_size dates
-                train_end_idx = (i + 1) * test_size  # Expanding window
-                if train_end_idx >= n_dates - test_size:
-                    train_end_idx = n_dates - test_size  # Ensure there's a test window
-                test_end_idx = min(train_end_idx + test_size, n_dates)
-                
-                # Skip if we'd have no test data
-                if train_end_idx >= n_dates or test_end_idx <= train_end_idx:
-                    continue
-                
-                train_dates = set(all_dates[:train_end_idx])
-                test_dates_wf = set(all_dates[train_end_idx:test_end_idx])
-                
+            for i, (sorted_train, sorted_test) in enumerate(chronological_windows(all_dates, n_windows)):
+                train_dates, test_dates_wf = set(sorted_train), set(sorted_test)
                 train_cache, train_market = self._filter_data_by_dates(train_dates)
                 test_cache, test_market = self._filter_data_by_dates(test_dates_wf)
                 
                 self._wf_windows.append((train_cache, train_market, test_cache, test_market))
                 
-                sorted_train = sorted(train_dates)
-                sorted_test = sorted(test_dates_wf)
                 window_info = {
                     'window': i + 1,
                     'train_days': len(train_dates),
